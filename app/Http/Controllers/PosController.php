@@ -5,18 +5,16 @@ namespace App\Http\Controllers;
 use App\Models\Dealer;
 use App\Models\Product;
 use App\Models\PurchaseOrder;
-use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
 
 class PosController extends Controller
 {
     public function index()
     {
-        $orders = PurchaseOrder::with('items')->latest('order_date')->latest('id')->get();
-        $products = Product::where('is_active', true)
-            ->withSum(['orderItems as tracked_qty' => fn($q) => $q->whereHas('purchaseOrder', fn($po) => $po->where('is_cancelled', false))], 'qty')
-            ->orderBy('category')->orderBy('name')->get();
+        $orders = PurchaseOrder::with('items.product')->latest('order_date')->latest('id')->get();
+        $products = Product::where('is_active', true)->orderBy('category')->orderBy('name')->get();
         $dealers = Dealer::where('is_active', true)->orderBy('name')->get();
 
         return view('pos.index', compact('orders', 'products', 'dealers'));
@@ -28,7 +26,8 @@ class PosController extends Controller
             'po_number' => 'required|string|max:50|unique:purchase_orders,po_number',
             'order_date' => 'required|date',
             'dealer_id' => 'required|exists:dealers,id',
-            'city' => 'required|string|max:100',
+            'dealer_address' => 'nullable|string|max:255',
+            'city' => 'nullable|string|max:100',
             'region' => 'required|in:mindanao,visayas',
             'courier' => 'required|string|max:50',
             'remarks' => 'nullable|string|max:255',
@@ -42,7 +41,6 @@ class PosController extends Controller
             'items.*.code' => 'nullable|string|max:50',
             'items.*.name' => 'required|string|max:255',
             'items.*.size' => 'nullable|string|max:50',
-            'items.*.brand_type' => 'nullable|in:house,outside',
             'items.*.qty' => 'required|integer|min:1',
             'items.*.ws' => 'required|numeric|min:0',
             'items.*.disc' => 'required|numeric|min:0|max:100',
@@ -51,12 +49,14 @@ class PosController extends Controller
 
         $po = DB::transaction(function () use ($data) {
             $dealer = Dealer::findOrFail($data['dealer_id']);
-            $cityUpper = strtoupper(trim($data['city']));
             $poNumber = strtoupper(trim($data['po_number']));
-            $controlNo = $cityUpper . ' - ' . $poNumber;
+            $controlNo = 'DAVAO - ' . $poNumber;
 
-            if (empty($dealer->city)) {
-                $dealer->update(['city' => $cityUpper]);
+            $cityUpper = !empty($data['city']) ? strtoupper(trim($data['city'])) : ($dealer->city ?? null);
+            $address = !empty($data['dealer_address']) ? trim($data['dealer_address']) : ($dealer->address ?? $cityUpper);
+
+            if (empty($dealer->address) && !empty($address)) {
+                $dealer->update(['address' => $address]);
             }
 
             $po = PurchaseOrder::create([
@@ -65,6 +65,7 @@ class PosController extends Controller
                 'order_date' => $data['order_date'],
                 'dealer_id' => $dealer->id,
                 'dealer_name_snapshot' => $dealer->name,
+                'dealer_address' => $address,
                 'city' => $cityUpper,
                 'region' => $data['region'],
                 'courier' => $data['courier'],
@@ -84,7 +85,6 @@ class PosController extends Controller
                     'code_snapshot' => $product ? $product->code : ($line['code'] ?: null),
                     'name_snapshot' => $product ? $product->name : $line['name'],
                     'size_snapshot' => $product ? $product->size : ($line['size'] ?? null),
-                    'brand_type_snapshot' => $product ? ($product->brand_type ?? 'house') : ($line['brand_type'] ?? 'house'),
                     'qty' => $line['qty'],
                     'wholesale_snapshot' => $product ? $product->wholesale_price : $line['ws'],
                     'discount_snapshot' => $product ? $product->default_discount : $line['disc'],
@@ -92,11 +92,17 @@ class PosController extends Controller
                 ]);
             }
 
+            // If shipping_fee wasn't set manually, persist computed SF
+            if ((float) $po->shipping_fee <= 0) {
+                $po->load('items.product');
+                $po->update(['shipping_fee' => $po->computed_sf]);
+            }
+
             return $po;
         });
 
         return back()
-            ->with('success', "Purchase Order {$po->display_control_no} created!")
+            ->with('success', "Purchase Order {$po->display_control_no} created! Ready to screenshot & send to Main Office.")
             ->with('created_order_id', $po->id);
     }
 
@@ -130,7 +136,6 @@ class PosController extends Controller
             'code' => 'nullable|string|max:50',
             'name' => 'required|string|max:255',
             'category' => 'required|string|max:100',
-            'brand_type' => 'required|in:house,outside',
             'size' => 'nullable|string|max:50',
             'moq' => 'required|integer|min:1',
             'srp' => 'required|numeric|min:0',
@@ -154,220 +159,219 @@ class PosController extends Controller
 
     public function storeDealer(Request $request)
     {
+        $id = $request->input('id');
         $data = $request->validate([
-            'name' => 'required|string|max:255|unique:dealers,name',
+            'id' => 'nullable|exists:dealers,id',
+            'name' => ['required', 'string', 'max:255', Rule::unique('dealers', 'name')->ignore($id)],
+            'address' => 'nullable|string|max:255',
             'city' => 'nullable|string|max:100',
             'region' => 'required|in:mindanao,visayas',
             'default_courier' => 'required|string|max:50',
             'notes' => 'nullable|string|max:255',
         ]);
-        if (!empty($data['city'])) {
-            $data['city'] = strtoupper(trim($data['city']));
+
+        if (!empty($data['city'])) $data['city'] = strtoupper(trim($data['city']));
+        if (!empty($data['address'])) $data['address'] = trim($data['address']);
+
+        if (!empty($data['id'])) {
+            Dealer::findOrFail($data['id'])->update($data);
+            return back()->with('success', 'Dealer information updated!');
         }
+
         Dealer::create($data);
         return back()->with('success', 'Dealer added!');
     }
 
-    private function detectBrandType(?string $name, ?string $explicit = null): string
-    {
-        if ($explicit) {
-            $e = strtolower(trim($explicit));
-            if (str_contains($e, 'out') || str_contains($e, 'lic')) return 'outside';
-            if (str_contains($e, 'house') || str_contains($e, 'dakki')) return 'house';
-        }
-        $n = strtolower((string) $name);
-        foreach (['kitty', 'hello kitty', 'kt ', 'spongebob', 'sb ', 'sanrio', 'kuromi', 'cinnamoroll', 'mymelody', 'disney', 'pokemon'] as $kw) {
-            if (str_contains($n, $kw)) return 'outside';
-        }
-        return 'house';
-    }
-
-    public function importCsv(Request $request)
-    {
-        $request->validate([
-            'csv_file' => 'required|file|mimes:csv,txt|max:10240',
-        ]);
-
-        $handle = fopen($request->file('csv_file')->getRealPath(), 'r');
-        $rawHeaders = fgetcsv($handle);
-        if (!$rawHeaders) {
-            return back()->withErrors(['csv_file' => 'CSV file is empty.']);
-        }
-
-        $headers = array_map(fn($h) => strtolower(trim(preg_replace('/[^a-zA-Z0-9]+/', '_', $h), '_')), $rawHeaders);
-        $col = fn($row, $candidates) => collect($candidates)->map(function ($key) use ($headers, $row) {
-            $idx = array_search($key, $headers, true);
-            return $idx !== false && isset($row[$idx]) ? trim($row[$idx]) : null;
-        })->first(fn($v) => $v !== null && $v !== '');
-
-        $num = fn($v) => $v === null || $v === '' ? 0.0 : (float) preg_replace('/[^0-9.\-]/', '', $v);
-        $parseDate = function ($v) {
-            if (!$v) return null;
-            try { return Carbon::parse($v)->format('Y-m-d'); } catch (\Throwable $e) { return null; }
-        };
-
-        $grouped = [];
-        while (($row = fgetcsv($handle)) !== false) {
-            if (!array_filter($row, fn($v) => trim((string) $v) !== '')) continue;
-
-            $poNum = strtoupper((string) $col($row, ['po_number', 'po', 'po_no', 'control_no']));
-            $dealerName = (string) $col($row, ['dealer', 'dealer_name', 'customer', 'name']);
-            if (!$poNum || !$dealerName || str_contains(strtolower($dealerName), 'total')) continue;
-
-            if (!isset($grouped[$poNum])) {
-                $grouped[$poNum] = [
-                    'po_number' => $poNum,
-                    'order_date' => $parseDate($col($row, ['order_date', 'po_date', 'date'])) ?? now()->format('Y-m-d'),
-                    'dealer_name' => $dealerName,
-                    'city' => strtoupper((string) ($col($row, ['city', 'area', 'location']) ?? '')),
-                    'region' => strtolower((string) ($col($row, ['region']) ?? 'mindanao')) === 'visayas' ? 'visayas' : 'mindanao',
-                    'courier' => (string) ($col($row, ['courier', 'shipping', 'via']) ?? 'SPX'),
-                    'jo_number' => $col($row, ['jo_number', 'jo', 'jo_no']),
-                    'jo_date' => $parseDate($col($row, ['jo_date'])),
-                    'date_shipped' => $parseDate($col($row, ['date_shipped', 'shipped_date'])),
-                    'shipping_fee' => $num($col($row, ['sf', 'shipping_fee'])),
-                    'served_net' => $num($col($row, ['served', 'served_net', 'served_amount'])),
-                    'remarks' => $col($row, ['remarks', 'terms']),
-                    'bank_name' => $col($row, ['bank', 'bank_name']),
-                    'cheque_no' => $col($row, ['cheque', 'cheque_no']),
-                    'due_date' => $parseDate($col($row, ['due_date'])),
-                    'is_cancelled' => str_contains(strtolower((string) $col($row, ['status'])), 'cancel'),
-                    'lines' => [],
-                ];
-            }
-
-            $qty = max(1, (int) $num($col($row, ['qty', 'quantity', 'pcs'])));
-            $itemName = $col($row, ['item', 'item_description', 'description', 'product']);
-            $code = $col($row, ['code', 'sku']);
-            $brandExplicit = $col($row, ['brand_type', 'brand']);
-            $ws = $num($col($row, ['wholesale', 'wholesale_price', 'ws', 'unit_price']));
-            $disc = $col($row, ['disc', 'discount', 'disc_pct']);
-            $discVal = $disc !== null ? $num($disc) : 5.0;
-
-            if ($itemName) {
-                $grouped[$poNum]['lines'][] = [
-                    'code' => $code, 'name' => $itemName,
-                    'brand_type' => $this->detectBrandType($itemName, $brandExplicit),
-                    'size' => $col($row, ['size']), 'qty' => $qty, 'ws' => $ws, 'disc' => $discVal,
-                ];
-            } else {
-                $gross = $num($col($row, ['gross', 'gross_amount']));
-                $net = $num($col($row, ['net', 'net_amount']));
-                $unitWs = $gross > 0 ? round($gross / $qty, 2) : ($net > 0 ? round(($net / 0.95) / $qty, 2) : 0);
-                $calcDisc = ($gross > 0 && $net > 0) ? round((1 - ($net / $gross)) * 100, 2) : 5.0;
-                $grouped[$poNum]['lines'][] = [
-                    'code' => null, 'name' => 'Excel Imported Order (' . $qty . ' pcs)',
-                    'brand_type' => $this->detectBrandType(null, $brandExplicit),
-                    'size' => null, 'qty' => $qty, 'ws' => $unitWs, 'disc' => $calcDisc,
-                ];
-            }
-        }
-        fclose($handle);
-
-        $imported = 0; $skipped = 0;
-        DB::transaction(function () use ($grouped, &$imported, &$skipped) {
-            foreach ($grouped as $poData) {
-                if (PurchaseOrder::where('po_number', $poData['po_number'])->exists()) {
-                    $skipped++;
-                    continue;
-                }
-
-                $dealer = Dealer::firstOrCreate(
-                    ['name' => $poData['dealer_name']],
-                    ['city' => $poData['city'] ?: null, 'region' => $poData['region'], 'default_courier' => $poData['courier']]
-                );
-
-                $city = $poData['city'] ?: ($dealer->city ?: 'DAVAO');
-                $po = PurchaseOrder::create([
-                    'po_number' => $poData['po_number'],
-                    'po_control_no' => $city . ' - ' . $poData['po_number'],
-                    'jo_number' => $poData['jo_number'],
-                    'jo_date' => $poData['jo_date'],
-                    'date_shipped' => $poData['date_shipped'],
-                    'order_date' => $poData['order_date'],
-                    'dealer_id' => $dealer->id,
-                    'dealer_name_snapshot' => $dealer->name,
-                    'city' => $city,
-                    'region' => $poData['region'],
-                    'courier' => $poData['courier'],
-                    'remarks' => $poData['remarks'],
-                    'bank_name' => $poData['bank_name'],
-                    'cheque_no' => $poData['cheque_no'],
-                    'due_date' => $poData['due_date'],
-                    'shipping_fee' => $poData['shipping_fee'],
-                    'served_net' => $poData['served_net'],
-                    'is_cancelled' => $poData['is_cancelled'],
-                ]);
-
-                foreach ($poData['lines'] as $l) {
-                    $product = $l['code'] ? Product::where('code', $l['code'])->first() : null;
-                    $po->items()->create([
-                        'product_id' => $product?->id,
-                        'code_snapshot' => $l['code'],
-                        'name_snapshot' => $product ? $product->name : $l['name'],
-                        'size_snapshot' => $product ? $product->size : $l['size'],
-                        'brand_type_snapshot' => $product ? ($product->brand_type ?? 'house') : $l['brand_type'],
-                        'qty' => $l['qty'],
-                        'wholesale_snapshot' => $l['ws'] > 0 ? $l['ws'] : ($product?->wholesale_price ?? 0),
-                        'discount_snapshot' => $l['disc'],
-                        'moq_snapshot' => $product?->moq ?? 1,
-                    ]);
-                }
-                $imported++;
-            }
-        });
-
-        return back()->with('success', "Excel CSV import complete: {$imported} PO(s) imported into MySQL" . ($skipped ? ", {$skipped} duplicate(s) skipped." : "."));
-    }
-
     public function exportCsv()
     {
-        $orders = PurchaseOrder::with('items')->orderBy('order_date', 'desc')->get();
+        return $this->streamOrdersCsv(PurchaseOrder::with('items.product')->orderBy('order_date', 'desc')->get(), 'dakki_all_orders_' . date('Y-m-d') . '.csv');
+    }
+
+    public function exportFilteredCsv(Request $request)
+    {
+        $orders = PurchaseOrder::with('items.product')->orderBy('order_date', 'desc')->get()->filter(function ($o) use ($request) {
+            if ($request->filled('from') && $o->order_date->format('Y-m-d') < $request->from) return false;
+            if ($request->filled('to') && $o->order_date->format('Y-m-d') > $request->to) return false;
+            if ($request->filled('status') && $request->status !== 'ALL' && $o->status !== $request->status) return false;
+            if ($request->filled('courier') && $request->courier !== 'ALL' && $o->courier !== $request->courier) return false;
+            if ($request->filled('region') && $request->region !== 'ALL' && $o->region !== $request->region) return false;
+            if ($request->filled('dealer') && $request->dealer !== 'ALL' && $o->dealer_name_snapshot !== $request->dealer) return false;
+            return true;
+        });
+
+        if ($request->input('mode') === 'items') {
+            return response()->streamDownload(function () use ($orders) {
+                $out = fopen('php://output', 'w');
+                fputcsv($out, ['PO Control #', 'PO Date', 'JO #', 'Dealer', 'Address', 'Code', 'Item', 'Size', 'Qty', 'Wholesale', 'Gross', 'Disc %', 'Net Total']);
+                foreach ($orders as $o) {
+                    foreach ($o->items as $l) {
+                        $gross = $l->qty * $l->wholesale_snapshot;
+                        $net = $gross * (1 - $l->discount_snapshot / 100);
+                        fputcsv($out, [
+                            $o->display_control_no, $o->order_date->format('Y-m-d'), $o->jo_number ?? '',
+                            $o->dealer_name_snapshot, $o->dealer_address ?? $o->city ?? '',
+                            $l->code_snapshot ?: 'NO CODE', $l->name_snapshot, $l->size_snapshot,
+                            $l->qty, $l->wholesale_snapshot, round($gross, 2), $l->discount_snapshot, round($net, 2)
+                        ]);
+                    }
+                }
+                fclose($out);
+            }, 'dakki_itemized_report_' . date('Y-m-d') . '.csv');
+        }
+
+        return $this->streamOrdersCsv($orders, 'dakki_custom_report_' . date('Y-m-d') . '.csv');
+    }
+
+    private function streamOrdersCsv($orders, string $filename)
+    {
         return response()->streamDownload(function () use ($orders) {
             $out = fopen('php://output', 'w');
             fputcsv($out, [
                 'PO Control #', 'PO #', 'PO Date', 'JO #', 'JO Date', 'Date Shipped',
-                'City', 'Dealer', 'Courier', 'Qty', 'Gross',
-                'House Brands Net', 'Outside Brands Net', 'Total Net',
-                'Served', 'Unserved', 'SF', 'Status'
+                'Dealer', 'Address', 'Courier', 'Qty', 'Gross', 'Net', 'Served', 'Unserved', 'Computed SF', 'Status'
             ]);
             foreach ($orders as $o) {
                 fputcsv($out, [
                     $o->display_control_no, $o->po_number, $o->order_date->format('Y-m-d'),
                     $o->jo_number ?? '', $o->jo_date?->format('Y-m-d') ?? '', $o->date_shipped?->format('Y-m-d') ?? '',
-                    $o->city, $o->dealer_name_snapshot, $o->courier, $o->total_qty, $o->gross_amount,
-                    $o->house_net, $o->outside_net, $o->net_amount,
-                    $o->served_net, $o->unserved_net, $o->shipping_fee, $o->status
+                    $o->dealer_name_snapshot, $o->dealer_address ?? $o->city ?? '', $o->courier, $o->total_qty,
+                    $o->gross_amount, $o->net_amount, $o->served_net, $o->unserved_net, $o->computed_sf, $o->status
                 ]);
             }
             fclose($out);
-        }, 'dakki_orders_brand_summary_' . date('Y-m-d') . '.csv');
+        }, $filename);
     }
 
-    public function exportBrandItemsCsv()
+    public function downloadSampleCsv()
     {
-        $orders = PurchaseOrder::with('items')->orderBy('order_date', 'desc')->get();
-        return response()->streamDownload(function () use ($orders) {
+        return response()->streamDownload(function () {
             $out = fopen('php://output', 'w');
-            fputcsv($out, [
-                'PO Control #', 'PO Date', 'JO #', 'Date Shipped', 'Dealer', 'Brand Type',
-                'Code', 'Item Description', 'Size', 'Qty', 'Wholesale', 'Gross', 'Disc %', 'Net Total', 'PO Status'
-            ]);
-            foreach ($orders as $o) {
-                foreach ($o->items as $l) {
-                    $g = round($l->qty * $l->wholesale_snapshot, 2);
-                    $n = round($g * (1 - $l->discount_snapshot / 100), 2);
-                    $bLabel = ($l->brand_type_snapshot === 'outside') ? 'Outside Brand (Licensed)' : 'House Brand (Dakki)';
-                    fputcsv($out, [
-                        $o->display_control_no, $o->order_date->format('Y-m-d'),
-                        $o->jo_number ?? '', $o->date_shipped?->format('Y-m-d') ?? '',
-                        $o->dealer_name_snapshot, $bLabel,
-                        $l->code_snapshot ?? 'NO CODE', $l->name_snapshot, $l->size_snapshot ?? '',
-                        $l->qty, $l->wholesale_snapshot, $g, $l->discount_snapshot, $n, $o->status
-                    ]);
-                }
-            }
+            fputcsv($out, ['po_number', 'order_date', 'dealer', 'address', 'courier', 'region', 'qty', 'gross', 'net', 'served_net', 'shipping_fee', 'jo_number', 'jo_date', 'date_shipped', 'remarks']);
+            fputcsv($out, ['18-1201', '2026-12-01', 'JUGARAP, KATHY KIETH P.', 'Tagum City, Davao del Norte', 'SPX', 'mindanao', '20', '7040', '6688', '6688', '904', 'JO-9910', '2026-12-02', '2026-12-04', 'PDC 60 Days']);
             fclose($out);
-        }, 'dakki_brand_itemized_report_' . date('Y-m-d') . '.csv');
+        }, 'dakki_import_template.csv');
+    }
+
+    public function importCsv(Request $request)
+    {
+        $request->validate(['csv_file' => 'required|file|mimes:csv,txt|max:5120']);
+        $handle = fopen($request->file('csv_file')->getRealPath(), 'r');
+        $rawHeaders = fgetcsv($handle);
+        if (!$rawHeaders) return back()->withErrors(['csv_file' => 'CSV file is empty.']);
+
+        $headers = array_map(fn($h) => strtolower(trim(preg_replace('/^\xEF\xBB\xBF/', '', $h))), $rawHeaders);
+        $imported = 0; $skipped = 0;
+
+        DB::transaction(function () use ($handle, $headers, &$imported, &$skipped) {
+            while (($row = fgetcsv($handle)) !== false) {
+                if (count(array_filter($row, fn($v) => trim((string)$v) !== '')) === 0) continue;
+                $rec = [];
+                foreach ($headers as $i => $h) $rec[$h] = isset($row[$i]) ? trim($row[$i]) : '';
+
+                $poNum = strtoupper($rec['po_number'] ?? $rec['po #'] ?? $rec['po#'] ?? '');
+                $dealerName = $rec['dealer'] ?? $rec['name of dealer'] ?? $rec['dealer_name'] ?? '';
+                if (!$poNum || !$dealerName) { $skipped++; continue; }
+                if (PurchaseOrder::where('po_number', $poNum)->exists()) { $skipped++; continue; }
+
+                $dealer = Dealer::firstOrCreate(
+                    ['name' => $dealerName],
+                    [
+                        'address' => $rec['address'] ?? null,
+                        'region' => strtolower($rec['region'] ?? 'mindanao') === 'visayas' ? 'visayas' : 'mindanao',
+                        'default_courier' => $rec['courier'] ?? 'SPX',
+                    ]
+                );
+
+                $cleanNum = fn($v) => (float) preg_replace('/[^0-9.\-]/', '', (string) ($v ?? '0'));
+                $qty = max(1, (int) $cleanNum($rec['qty'] ?? 1));
+                $gross = $cleanNum($rec['gross'] ?? $rec['gross amount'] ?? 0);
+                $net = $cleanNum($rec['net'] ?? $rec['net amount'] ?? $gross);
+                $served = $cleanNum($rec['served_net'] ?? $rec['served'] ?? $rec['served amount'] ?? 0);
+                $sf = $cleanNum($rec['shipping_fee'] ?? $rec['sf'] ?? 0);
+                $wsUnit = $qty > 0 ? round($gross / $qty, 2) : 0;
+                $discPct = $gross > 0 ? round(max(0, (1 - ($net / $gross)) * 100), 2) : 5.00;
+
+                $parseDate = function ($d) {
+                    if (!$d) return null;
+                    try { return \Carbon\Carbon::parse($d)->format('Y-m-d'); } catch (\Throwable $e) { return null; }
+                };
+
+                $po = PurchaseOrder::create([
+                    'po_number' => $poNum,
+                    'po_control_no' => 'DAVAO - ' . $poNum,
+                    'jo_number' => ($rec['jo_number'] ?? $rec['jo #'] ?? '') ?: null,
+                    'jo_date' => $parseDate($rec['jo_date'] ?? null),
+                    'date_shipped' => $parseDate($rec['date_shipped'] ?? null),
+                    'order_date' => $parseDate($rec['order_date'] ?? $rec['date'] ?? null) ?? date('Y-m-d'),
+                    'dealer_id' => $dealer->id,
+                    'dealer_name_snapshot' => $dealer->name,
+                    'dealer_address' => ($rec['address'] ?? '') ?: $dealer->address,
+                    'city' => $dealer->city,
+                    'region' => strtolower($rec['region'] ?? $dealer->region) === 'visayas' ? 'visayas' : 'mindanao',
+                    'courier' => ($rec['courier'] ?? '') ?: $dealer->default_courier,
+                    'remarks' => ($rec['remarks'] ?? '') ?: 'Imported from Excel CSV',
+                    'shipping_fee' => $sf,
+                    'rebate_deduction' => 0,
+                    'served_net' => $served,
+                ]);
+
+                $po->items()->create([
+                    'product_id' => null,
+                    'code_snapshot' => ($rec['code'] ?? '') ?: null,
+                    'name_snapshot' => ($rec['item'] ?? '') ?: 'Imported Excel Order Summary',
+                    'size_snapshot' => $rec['size'] ?? null,
+                    'qty' => $qty,
+                    'wholesale_snapshot' => $wsUnit,
+                    'discount_snapshot' => $discPct,
+                    'moq_snapshot' => 1,
+                ]);
+                $imported++;
+            }
+        });
+        fclose($handle);
+
+        return back()->with('success', "Orders CSV Import complete: {$imported} imported, {$skipped} skipped.");
+    }
+
+    public function importDealersCsv(Request $request)
+    {
+        $request->validate(['dealer_csv_file' => 'required|file|mimes:csv,txt|max:5120']);
+        $handle = fopen($request->file('dealer_csv_file')->getRealPath(), 'r');
+        $rawHeaders = fgetcsv($handle);
+        if (!$rawHeaders) return back()->withErrors(['dealer_csv_file' => 'Dealer CSV file is empty.']);
+
+        $headers = array_map(fn($h) => strtolower(trim(preg_replace('/^\xEF\xBB\xBF/', '', $h))), $rawHeaders);
+        $updated = 0;
+
+        DB::transaction(function () use ($handle, $headers, &$updated) {
+            while (($row = fgetcsv($handle)) !== false) {
+                if (count(array_filter($row, fn($v) => trim((string)$v) !== '')) === 0) continue;
+                $rec = [];
+                foreach ($headers as $i => $h) $rec[$h] = isset($row[$i]) ? trim($row[$i]) : '';
+
+                $name = $rec['name'] ?? $rec['dealer'] ?? $rec['name of dealer'] ?? $rec['dealer_name'] ?? '';
+                if (!$name) continue;
+
+                $addr = $rec['address'] ?? $rec['full address'] ?? $rec['dealer_address'] ?? '';
+                $city = $rec['city'] ?? '';
+                $region = strtolower($rec['region'] ?? 'mindanao') === 'visayas' ? 'visayas' : 'mindanao';
+                $courier = $rec['courier'] ?? $rec['default_courier'] ?? 'SPX';
+
+                Dealer::updateOrCreate(
+                    ['name' => $name],
+                    array_filter([
+                        'address' => $addr ?: null,
+                        'city' => $city ? strtoupper($city) : null,
+                        'region' => $region,
+                        'default_courier' => $courier,
+                        'notes' => $rec['notes'] ?? null,
+                    ], fn($v) => $v !== null)
+                );
+                $updated++;
+            }
+        });
+        fclose($handle);
+
+        return back()->with('success', "Dealer Addresses updated/imported for {$updated} dealer(s)!");
     }
 }

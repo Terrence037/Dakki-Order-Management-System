@@ -8,7 +8,7 @@ class PurchaseOrder extends Model
 {
     protected $fillable = [
         'po_number', 'po_control_no', 'jo_number', 'jo_date', 'date_shipped',
-        'order_date', 'dealer_id', 'dealer_name_snapshot',
+        'order_date', 'dealer_id', 'dealer_name_snapshot', 'dealer_address',
         'city', 'region', 'courier', 'remarks', 'bank_name', 'cheque_no', 'due_date',
         'shipping_fee', 'rebate_deduction', 'served_net', 'is_cancelled',
     ];
@@ -28,8 +28,7 @@ class PurchaseOrder extends Model
 
     public function getDisplayControlNoAttribute(): string
     {
-        if ($this->po_control_no) return $this->po_control_no;
-        return $this->city ? strtoupper($this->city) . ' - ' . $this->po_number : $this->po_number;
+        return 'DAVAO - ' . $this->po_number;
     }
 
     public function getTotalQtyAttribute(): int
@@ -47,26 +46,30 @@ class PurchaseOrder extends Model
         return round($this->items->sum(fn($i) => $i->qty * $i->wholesale_snapshot * (1 - $i->discount_snapshot / 100)), 2);
     }
 
-    public function getHouseNetAttribute(): float
+    public function getComputedSfAttribute(): float
     {
-        return round($this->items->where('brand_type_snapshot', '!=', 'outside')
-            ->sum(fn($i) => $i->qty * $i->wholesale_snapshot * (1 - $i->discount_snapshot / 100)), 2);
-    }
-
-    public function getOutsideNetAttribute(): float
-    {
-        return round($this->items->where('brand_type_snapshot', 'outside')
-            ->sum(fn($i) => $i->qty * $i->wholesale_snapshot * (1 - $i->discount_snapshot / 100)), 2);
-    }
-
-    public function getHouseQtyAttribute(): int
-    {
-        return (int) $this->items->where('brand_type_snapshot', '!=', 'outside')->sum('qty');
-    }
-
-    public function getOutsideQtyAttribute(): int
-    {
-        return (int) $this->items->where('brand_type_snapshot', 'outside')->sum('qty');
+        if ((float) $this->shipping_fee > 0) {
+            return round((float) $this->shipping_fee, 2);
+        }
+        $total = 0.0;
+        foreach ($this->items as $item) {
+            if (!$item->product) continue;
+            $moq = max(1, (int) ($item->moq_snapshot ?: $item->product->moq ?: 1));
+            $rate = 0;
+            if ($this->courier === 'SPX') {
+                $rate = $this->region === 'visayas'
+                    ? ((float) $item->product->sf_visayas_spx ?: (float) $item->product->sf_mindanao_spx)
+                    : (float) $item->product->sf_mindanao_spx;
+            } elseif ($this->courier === 'J&T') {
+                $rate = $this->region === 'visayas'
+                    ? ((float) $item->product->sf_visayas_jnt ?: (float) $item->product->sf_mindanao_jnt)
+                    : (float) $item->product->sf_mindanao_jnt;
+            } elseif ($this->courier === 'FLASH') {
+                $rate = (float) $item->product->sf_flash;
+            }
+            $total += ($item->qty / $moq) * $rate;
+        }
+        return round($total, 2);
     }
 
     public function getUnservedNetAttribute(): float
